@@ -144,6 +144,12 @@ function textoValorContrato(ct) {
   const ult = ct.valorUltimaSessao != null && Math.round(ct.valorUltimaSessao * 100) !== Math.round(ct.valorSessao * 100);
   return `${fmtUSD(ct.valorContrato)} × ${String(ct.percentualCoach).replace('.', ',')}% ÷ ${ct.sessoesContratadas} = ${fmtUSD(ct.valorSessao)} por sessão${ult ? ` (última: ${fmtUSD(ct.valorUltimaSessao)})` : ''}`;
 }
+// sessões de um cliente/serviço lançadas sem contrato (não recusadas), separadas em meses abertos e fechados
+function semContrato(clienteId, servico = 'sessao') {
+  if (!clienteId || clienteId === '__novo') return { abertas: [], fechadas: [] };
+  const l = S.sessoes.filter((x) => x.clienteId === clienteId && !x.contratoId && (x.servico || 'sessao') === servico && x.status !== 'recusada');
+  return { abertas: l.filter((x) => !fechado(x.coachId, x.mes)), fechadas: l.filter((x) => fechado(x.coachId, x.mes)) };
+}
 // prévia do cálculo no cadastro do contrato
 function calcContratoTexto(total, pct, sessoes) {
   const t = Number(total), p = Number(pct), n = parseInt(sessoes, 10);
@@ -762,7 +768,7 @@ function vContratos() {
     const cor = usadas > tot ? 'var(--bad)' : usadas >= tot ? 'var(--pend)' : 'var(--accent)';
     return `<tr><td class="num" style="white-space:nowrap"><b>${esc(c.numero)}</b></td><td>${esc(c.nome || '')}${servicoCt(c) !== 'sessao' ? `<div class="nota">Serviço: ${esc(nomeServico(cfgCoach(usuario(c.coachId)), servicoCt(c)))}</div>` : ''}${c.obs ? `<div class="nota">${esc(c.obs)}</div>` : ''}</td>
       <td>${esc(nomeCliente(c.clienteId) || c.clienteNome || '')}</td><td>${esc(usuario(c.coachId)?.nome || '')}</td>
-      <td class="num" style="min-width:130px">${usadas} de ${tot}${Number(c.sessoesAnteriores) ? `<div class="nota">${c.sessoesAnteriores} antes do sistema</div>` : ''}
+      <td class="num" style="min-width:130px">${usadas} de ${tot}${Number(c.sessoesAnteriores) ? `<div class="nota">${c.sessoesAnteriores} antes do sistema</div>` : ''}${(() => { if (c.status !== 'ativo') return ''; const a = semContrato(c.clienteId, servicoCt(c)).abertas.reduce((t, x) => t + (Number(x.quantidade) || 1), 0); return a ? `<div class="nota" style="color:var(--bad)">+ ${a} sem contrato em mês aberto: clique em Editar para vincular</div>` : ''; })()}
         <div style="height:5px;border-radius:3px;background:var(--line);margin-top:4px"><div style="height:5px;border-radius:3px;width:${pct}%;background:${cor}"></div></div></td>
       <td class="r">${fmtUSD(c.valorSessao)}${Number(c.valorContrato) > 0 ? `<div class="nota num">${fmtUSD(c.valorContrato)} × ${String(c.percentualCoach).replace('.', ',')}% ÷ ${tot}</div>` : ''}${c.valorUltimaSessao != null && Math.round(c.valorUltimaSessao * 100) !== Math.round(c.valorSessao * 100) ? `<div class="nota num">última: ${fmtUSD(c.valorUltimaSessao)}</div>` : ''}</td><td>${c.dataInicio ? fmtDiaAno(c.dataInicio) : '<span class="nota">—</span>'}</td>
       <td>${c.status !== 'ativo' ? '<span class="pill p-aberto">Encerrado</span>' : usadas >= tot ? '<span class="pill p-pendente">Completo</span>' : '<span class="pill p-aprovada">Ativo</span>'}</td>
@@ -1023,8 +1029,9 @@ function modal() {
     const servico = m.servico ?? (c ? servicoCt(c) : 'sessao');
     const forma = m.forma ?? (c && !(Number(c.valorContrato) > 0) ? 'fixo' : 'pct');
     const travaUso = c && usadasDe(c.id) - (Number(c.sessoesAnteriores) || 0) > 0;
-    const abertasSem = !c && cliente && cliente !== '__novo'
-      ? S.sessoes.filter((x) => x.clienteId === cliente && !x.contratoId && (x.servico || 'sessao') === servico && x.status !== 'recusada' && !fechado(x.coachId, x.mes)) : [];
+    const { abertas: abertasSem, fechadas: fechadasSem } = semContrato(cliente, servico);
+    const qtd = (l) => l.reduce((a, x) => a + (Number(x.quantidade) || 1), 0);
+    const porMes = (l) => [...l.reduce((m, x) => m.set(x.mes, (m.get(x.mes) || 0) + (Number(x.quantidade) || 1)), new Map())].sort((a, b) => a[0].localeCompare(b[0])).map(([mm, q]) => `${mesLabel(mm)}: ${q}`).join(', ');
     corpo = `<form data-form="contrato" style="display:grid;gap:14px"><h2>${c ? `Contrato Nº ${esc(c.numero)}` : 'Novo contrato'}</h2>
       <div class="form">
         <div class="campo"><label for="ct-numero">Nº do contrato</label><input id="ct-numero" required maxlength="40" value="${esc(c?.numero || proximoNumeroContrato())}">${c ? '' : '<div class="dica">Gerado automaticamente (sequencial do ano).</div>'}</div>
@@ -1043,7 +1050,8 @@ function modal() {
         <div class="campo"><label for="ct-inicio">Início (opcional)</label><input id="ct-inicio" type="date" value="${c?.dataInicio || ''}"></div>
         <div class="campo largo"><label for="ct-obs">Observação (opcional)</label><input id="ct-obs" maxlength="300" value="${esc(c?.obs || '')}"></div>
       </div>
-      ${abertasSem.length ? `<label class="acoes"><input type="checkbox" id="ct-vincular" checked> Vincular a este contrato as ${abertasSem.length} sessão(ões) deste cliente já lançadas em meses abertos (${[...new Set(abertasSem.map((x) => mesLabel(x.mes)))].join(', ')}). Elas passam a contar no contrato e a usar o valor dele.</label>` : ''}
+      ${abertasSem.length ? `<label class="acoes"><input type="checkbox" id="ct-vincular" checked> Vincular a este contrato ${qtd(abertasSem) === 1 ? 'a sessão' : `as ${qtd(abertasSem)} sessões`} deste cliente lançada${qtd(abertasSem) === 1 ? '' : 's'} sem contrato em meses abertos (${porMes(abertasSem)}). Elas passam a contar no contrato, ganham numeração e passam a usar o valor dele.</label>` : ''}
+      ${fechadasSem.length ? `<div class="aviso atencao"><div>Este cliente tem <b>${qtd(fechadasSem)} sessão(ões) sem contrato em meses já fechados</b> (${porMes(fechadasSem)}). Meses fechados não podem ser vinculados: se essas sessões fazem parte deste contrato, some-as em <b>Sessões já feitas antes do sistema</b>${c ? ` (hoje: ${Number(c.sessoesAnteriores) || 0})` : ''}.</div></div>` : ''}
       <p class="nota" style="margin:0">"Sessões já feitas antes do sistema" são as que aconteceram antes de usar o sistema (ou fora dele). As sessões lançadas no sistema e vinculadas ao contrato são contadas automaticamente: não some as duas coisas.${c ? ' Mudar o valor altera os meses abertos; meses fechados não mudam.' : ''}</p>
       <div class="acoes"><button class="btn pri" type="submit">${c ? 'Salvar' : 'Cadastrar contrato'}</button><button class="btn" type="button" data-acao="fecharModal">Cancelar</button></div></form>`;
   } else if (m.tipo === 'excluirContrato') {
@@ -1426,9 +1434,8 @@ const forms = {
     if (!(sessoes >= 1 && sessoes <= 500)) return toast('Sessões contratadas: número inteiro de 1 a 500.', true);
     if (!(anteriores >= 0 && anteriores <= sessoes)) return toast('Sessões já feitas antes do sistema: de 0 até o total contratado.', true);
     if (!(valor >= 0)) return toast('Informe o valor ao coach por sessão.', true);
-    const abertas = !c && vincular && clienteId !== '__novo'
-      ? S.sessoes.filter((x) => x.clienteId === clienteId && !x.contratoId && (x.servico || 'sessao') === servico && x.status !== 'recusada' && !fechado(x.coachId, x.mes)) : [];
-    const jaLancadas = c ? usadasDe(c.id) - (Number(c.sessoesAnteriores) || 0) : abertas.reduce((a, x) => a + (Number(x.quantidade) || 1), 0);
+    const abertas = vincular && clienteId !== '__novo' ? semContrato(clienteId, servico).abertas : [];
+    const jaLancadas = (c ? usadasDe(c.id) - (Number(c.sessoesAnteriores) || 0) : 0) + abertas.reduce((a, x) => a + (Number(x.quantidade) || 1), 0);
     if (anteriores + jaLancadas > sessoes) return toast(`O total passaria do contratado: ${anteriores} antes do sistema + ${jaLancadas} lançadas no sistema = ${anteriores + jaLancadas} de ${sessoes}.`, true);
     S.modal = null; render();
     await tentar(async () => {
@@ -1439,7 +1446,7 @@ const forms = {
       if (c) await B.db.update('contratos', c.id, dados);
       else id = await B.db.add('contratos', { ...dados, status: 'ativo', criadoEm: B.db.agora(), criadoPorNome: S.perfil.nome });
       if (abertas.length) await gravarPorMes(abertas.map((x) => ({ op: 'update', col: 'sessoes', id: x.id, chave: `${x.coachId}_${x.mes}`, data: { contratoId: id } })));
-      toast(c ? `Contrato Nº ${numero} atualizado.` : `Contrato Nº ${numero} cadastrado${abertas.length ? ` e ${abertas.length} sessão(ões) vinculada(s)` : ''}.`);
+      toast(`Contrato Nº ${numero} ${c ? 'atualizado' : 'cadastrado'}${abertas.length ? ` e ${abertas.length} lançamento(s) vinculado(s)` : ''}.`);
     });
   },
   async problemaAprov() {
