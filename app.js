@@ -150,6 +150,52 @@ function semContrato(clienteId, servico = 'sessao') {
   const l = S.sessoes.filter((x) => x.clienteId === clienteId && !x.contratoId && (x.servico || 'sessao') === servico && x.status !== 'recusada');
   return { abertas: l.filter((x) => !fechado(x.coachId, x.mes)), fechadas: l.filter((x) => fechado(x.coachId, x.mes)) };
 }
+// link que abre a ficha do contrato (pop-up)
+const linkContrato = (ct, texto) => `<button type="button" class="ico" style="padding:0;color:var(--accent);text-decoration:underline;font:inherit;font-weight:600" data-acao="verContrato" data-id="${ct.id}" title="Ver o contrato">${esc(texto ?? ct.numero)}</button>`;
+// troca "Contrato 2026-0XX" na descrição de uma linha de valores por um link para o contrato
+function descComLink(l) {
+  const id = l.chave?.startsWith('ctu:') ? l.chave.slice(4) : l.chave?.startsWith('ct:') ? l.chave.slice(3) : null;
+  const ct = id && contrato(id);
+  if (!ct) return esc(l.descricao);
+  const txt = esc(l.descricao), alvo = esc(`Contrato ${ct.numero}`);
+  return txt.includes(alvo) ? txt.replace(alvo, linkContrato(ct, `Contrato ${ct.numero}`)) : `${txt} · ${linkContrato(ct)}`;
+}
+// comprovantes de pagamento do contrato (guardados no Firestore, coleção "comprovantes")
+const LIMITE_COMPROVANTE = 900000;   // caracteres do arquivo em base64 (o Firestore aceita até ~1 MB por documento)
+function lerArquivo(arq) {
+  return new Promise((ok, erro) => { const r = new FileReader(); r.onload = () => ok(r.result); r.onerror = () => erro(r.error); r.readAsDataURL(arq); });
+}
+// reduz a imagem (print) para caber no limite, mantendo leitura boa
+async function comprimirImagem(arq) {
+  const url = await lerArquivo(arq);
+  const img = await new Promise((ok, erro) => { const i = new Image(); i.onload = () => ok(i); i.onerror = () => erro(new Error('Não consegui abrir a imagem.')); i.src = url; });
+  for (const [lado, q] of [[1800, 0.85], [1600, 0.8], [1400, 0.75], [1200, 0.7], [1000, 0.65], [800, 0.6]]) {
+    const f = Math.min(1, lado / Math.max(img.width, img.height));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(img.width * f); cv.height = Math.round(img.height * f);
+    const cx = cv.getContext('2d'); cx.fillStyle = '#fff'; cx.fillRect(0, 0, cv.width, cv.height); cx.drawImage(img, 0, 0, cv.width, cv.height);
+    const d = cv.toDataURL('image/jpeg', q);
+    if (d.length <= LIMITE_COMPROVANTE) return d;
+  }
+  throw new Error('A imagem é grande demais. Recorte o print e tente de novo.');
+}
+// abre o comprovante numa aba nova (data: URL não abre direto no Chrome)
+function abrirComprovante(dados) {
+  const [cab, b64] = dados.split(',');
+  const tipo = cab.match(/data:([^;]+)/)?.[1] || 'application/octet-stream';
+  const bin = atob(b64), arr = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+  window.open(URL.createObjectURL(new Blob([arr], { type: tipo })), '_blank');
+}
+async function carregarComprovantes(ctId) {
+  try {
+    const l = await B.db.list('comprovantes', [['contratoId', '==', ctId]]);
+    l.sort((a, b) => String(a.enviadoEm || '').localeCompare(String(b.enviadoEm || '')));
+    if (S.modal?.tipo === 'verContrato' && S.modal.id === ctId) { S.modal.comps = l; S.modal.erroComps = ''; render(true); }
+  } catch (e) {
+    if (S.modal?.tipo === 'verContrato' && S.modal.id === ctId) { S.modal.comps = []; S.modal.erroComps = msgErro(e); render(true); }
+  }
+}
 // prévia do cálculo no cadastro do contrato
 function calcContratoTexto(total, pct, sessoes) {
   const t = Number(total), p = Number(pct), n = parseInt(sessoes, 10);
@@ -605,7 +651,7 @@ function vConferencia() {
   const filtros = [['todas', 'Todas'], ['pendente', 'Pendentes'], ['aprovada', 'Aprovadas'], ['recusada', 'Recusadas']];
   return `<div class="cab"><div><h1>Conferência</h1><p>${esc(c.nome)} · ${regraTexto(cfg)}</p></div>
       <div class="acoes" style="align-items:end">${seletorCoach()}${seletorMes()}</div></div>
-    ${trav ? '<div class="aviso fechado"><div><b>Mês fechado.</b> Nenhum lançamento pode ser alterado. ' + (isAdmin() ? 'Você pode reabrir no quadro de pagamento.' : 'Para corrigir, peça ao administrador para reabrir.') + '</div></div>' : alertas(coachId, todas, mapa)}
+    ${trav ? '<div class="aviso fechado"><div><b>Mês fechado.</b> Nenhum lançamento pode ser alterado. ' + (isAdmin() ? 'Você pode reabrir no quadro de pagamento.' : 'Para corrigir, peça ao financeiro ou ao administrador para reabrir.') + '</div></div>' : alertas(coachId, todas, mapa)}
     <div class="grid2">
       <section class="card">
         <div class="cab"><div class="acoes">${filtros.map(([k, t]) => `<button class="btn sm ${S.filtro === k ? 'pri' : ''}" data-acao="filtro" data-f="${k}">${t} <span class="num">${cont[k]}</span></button>`).join('')}</div>
@@ -766,7 +812,7 @@ function vContratos() {
   const linhas = lista.map((c) => {
     const usadas = usadasDe(c.id), tot = Number(c.sessoesContratadas), pct = Math.min(100, Math.round(usadas / tot * 100));
     const cor = usadas > tot ? 'var(--bad)' : usadas >= tot ? 'var(--pend)' : 'var(--accent)';
-    return `<tr><td class="num" style="white-space:nowrap"><b>${esc(c.numero)}</b></td><td>${esc(c.nome || '')}${servicoCt(c) !== 'sessao' ? `<div class="nota">Serviço: ${esc(nomeServico(cfgCoach(usuario(c.coachId)), servicoCt(c)))}</div>` : ''}${c.obs ? `<div class="nota">${esc(c.obs)}</div>` : ''}</td>
+    return `<tr><td class="num" style="white-space:nowrap">${linkContrato(c)}</td><td>${esc(c.nome || '')}${servicoCt(c) !== 'sessao' ? `<div class="nota">Serviço: ${esc(nomeServico(cfgCoach(usuario(c.coachId)), servicoCt(c)))}</div>` : ''}${c.obs ? `<div class="nota">${esc(c.obs)}</div>` : ''}</td>
       <td>${esc(nomeCliente(c.clienteId) || c.clienteNome || '')}</td><td>${esc(usuario(c.coachId)?.nome || '')}</td>
       <td class="num" style="min-width:130px">${usadas} de ${tot}${Number(c.sessoesAnteriores) ? `<div class="nota">${c.sessoesAnteriores} antes do sistema</div>` : ''}${(() => { if (c.status !== 'ativo') return ''; const a = semContrato(c.clienteId, servicoCt(c)).abertas.reduce((t, x) => t + (Number(x.quantidade) || 1), 0); return a ? `<div class="nota" style="color:var(--bad)">+ ${a} sem contrato em mês aberto: clique em Editar para vincular</div>` : ''; })()}
         <div style="height:5px;border-radius:3px;background:var(--line);margin-top:4px"><div style="height:5px;border-radius:3px;width:${pct}%;background:${cor}"></div></div></td>
@@ -887,7 +933,7 @@ function detalheValores(coachId) {
     const usado = l.valorUnit;
     const bate = ref === undefined || typeof ref === 'string' || usado == null ? null : Math.round(ref * 100) === Math.round(usado * 100);
     if (bate === false) divergencias++;
-    return `<tr><td>${esc(l.descricao)}</td><td class="r">${l.quantidade}</td>
+    return `<tr><td>${descComLink(l)}</td><td class="r">${l.quantidade}</td>
       <td class="r">${usado == null ? '<span class="nota">variável</span>' : fmtUSD(usado)}</td>
       <td class="r">${ref === undefined ? '<span class="nota">—</span>' : typeof ref === 'string' ? `<span class="nota">${esc(ref)}</span>` : fmtUSD(ref)}</td>
       <td class="r"><b>${fmtUSD(l.total)}</b></td>
@@ -917,7 +963,8 @@ function detalheValores(coachId) {
         <button class="btn bad" data-acao="modal" data-tipo="divergencia" data-id="${coachId}">Apontar divergência</button></div>` : ''}
       ${fech && (isAprov() || (isAdmin() && S.view === 'aprovacao')) && conf?.status === 'ok' && !f.aprovacao ? `<div class="acoes" style="margin-top:14px"><button class="btn pri" data-acao="modal" data-tipo="aprovar" data-id="${coachId}">Aprovar pagamento</button>
         <button class="btn bad" data-acao="modal" data-tipo="problemaAprov" data-id="${coachId}">Apontar problema</button></div>` : ''}
-      ${fech && isFin() && f.aprovacao ? '<p class="nota">Este mês já tem aprovação final. Para mudar a conferência, o administrador precisa reabrir o mês.</p>' : ''}
+      ${fech && isFin() && f.aprovacao ? '<p class="nota">Este mês já tem aprovação final. Para mudar alguma coisa, reabra o mês (a conferência e a aprovação são apagadas e o mês volta para a Bia).</p>' : ''}
+      ${fech && isFin() && f.origem !== 'planilha' ? `<div class="acoes" style="margin-top:10px"><button class="btn" data-acao="modal" data-tipo="reabrir">Reabrir mês</button></div>` : ''}
       ${fech ? `<div class="acoes" style="margin-top:10px"><button class="btn" data-acao="pdf" data-coach="${coachId}">Recibo em PDF</button>
         <button class="btn" data-acao="csv" data-coach="${coachId}">Exportar CSV (Excel)</button></div>` : ''}
       <p class="nota">Tabela atual: ${regraTexto(cfg)}</p>
@@ -946,10 +993,12 @@ function modal() {
     corpo = `<h2>Fechar ${mesLabel(S.mes)} de ${esc(usuario(coachId)?.nome)}</h2>
       ${pend ? `<div class="aviso erro"><div>Ainda há <b>${pend}</b> lançamento(s) pendente(s). Aprove ou recuse todos antes de fechar.</div></div>` : ''}
       ${rec ? `<div class="aviso atencao"><div><b>${rec}</b> lançamento(s) recusado(s) ficarão fora do pagamento.</div></div>` : ''}
-      <p>Valor que será fechado: <b class="num">${fmtUSD(r.total)}</b> (${r.sessoes} sessões, ${r.ativos} clientes ativos). Depois de fechado, ninguém consegue alterar os lançamentos deste mês${isAdmin() ? '' : ' (só o administrador pode reabrir)'}.</p>
+      <p>Valor que será fechado: <b class="num">${fmtUSD(r.total)}</b> (${r.sessoes} sessões, ${r.ativos} clientes ativos). Depois de fechado, ninguém consegue alterar os lançamentos deste mês${isAdmin() ? '' : ' (só o financeiro ou o administrador podem reabrir)'}.</p>
       <div class="acoes"><button class="btn pri" data-acao="confirmarFechar" ${pend ? 'disabled' : ''}>Fechar mês</button><button class="btn" data-acao="fecharModal">Cancelar</button></div>`;
   } else if (m.tipo === 'reabrir') {
-    corpo = `<h2>Reabrir ${mesLabel(S.mes)}?</h2><p>Os lançamentos voltam a poder ser alterados e o valor passa a ser recalculado com as regras atuais. O valor fechado anteriormente (${fmtUSD(fechamento(S.coachSel, S.mes)?.total)}) fica registrado no histórico do documento.</p>
+    const fr = fechamento(S.coachSel, S.mes);
+    corpo = `<h2>Reabrir ${mesLabel(S.mes)} · ${esc(usuario(S.coachSel)?.nome || '')}?</h2><p>Os lançamentos voltam a poder ser alterados e o valor passa a ser recalculado com as regras atuais. O valor fechado anteriormente (${fmtUSD(fr?.total)}) fica registrado no histórico do documento.</p>
+      ${fr?.conferencia || fr?.aprovacao ? '<p><b>A conferência de valores e a aprovação final deste mês serão apagadas.</b> Depois da correção, a Bia fecha de novo, o financeiro confere e o Ricardo aprova.</p>' : ''}
       <div class="acoes"><button class="btn pri" data-acao="confirmarReabrir">Reabrir</button><button class="btn" data-acao="fecharModal">Cancelar</button></div>`;
   } else if (m.tipo === 'editarBia') {
     const s = S.sessoes.find((x) => x.id === m.id);
@@ -1054,6 +1103,44 @@ function modal() {
       ${fechadasSem.length ? `<div class="aviso atencao"><div>Este cliente tem <b>${qtd(fechadasSem)} sessão(ões) sem contrato em meses já fechados</b> (${porMes(fechadasSem)}). Meses fechados não podem ser vinculados: se essas sessões fazem parte deste contrato, some-as em <b>Sessões já feitas antes do sistema</b>${c ? ` (hoje: ${Number(c.sessoesAnteriores) || 0})` : ''}.</div></div>` : ''}
       <p class="nota" style="margin:0">"Sessões já feitas antes do sistema" são as que aconteceram antes de usar o sistema (ou fora dele). As sessões lançadas no sistema e vinculadas ao contrato são contadas automaticamente: não some as duas coisas.${c ? ' Mudar o valor altera os meses abertos; meses fechados não mudam.' : ''}</p>
       <div class="acoes"><button class="btn pri" type="submit">${c ? 'Salvar' : 'Cadastrar contrato'}</button><button class="btn" type="button" data-acao="fecharModal">Cancelar</button></div></form>`;
+  } else if (m.tipo === 'verContrato') {
+    const c = contrato(m.id);
+    if (!c) { corpo = '<h2>Contrato não encontrado</h2><div class="acoes"><button class="btn" data-acao="fecharModal">Fechar</button></div>'; }
+    else {
+      const fx = usoContratos().faixa;
+      const ss = S.sessoes.filter((x) => x.contratoId === c.id && x.status !== 'recusada').sort((a, b) => (a.data || '').localeCompare(b.data || ''));
+      const usadas = usadasDe(c.id), tot = Number(c.sessoesContratadas);
+      const podeAnexar = isAdmin() || isFin();
+      const comps = m.comps;
+      const lin = (r, v) => `<tr><td class="nota" style="white-space:nowrap">${r}</td><td>${v}</td></tr>`;
+      corpo = `<h2>Contrato Nº ${esc(c.numero)}</h2>
+        <table class="resumo"><tbody>
+          ${lin('Nome', esc(c.nome || '—'))}
+          ${lin('Coach', esc(usuario(c.coachId)?.nome || '—'))}
+          ${lin('Cliente', esc(nomeCliente(c.clienteId) || c.clienteNome || '—'))}
+          ${lin('Serviço', esc(servicoCt(c) === 'sessao' ? 'Sessão' : nomeServico(cfgCoach(usuario(c.coachId)), servicoCt(c))))}
+          ${Number(c.valorContrato) > 0 ? lin('Valor do contrato', `<b class="num">${fmtUSD(c.valorContrato)}</b>`) : ''}
+          ${c.percentualCoach != null && Number(c.valorContrato) > 0 ? lin('Participação do coach', `<span class="num">${String(c.percentualCoach).replace('.', ',')}% = ${fmtUSD(valoresContrato(c.valorContrato, c.percentualCoach, tot).participacao)}</span>`) : ''}
+          ${lin('Valor por sessão', `<span class="num">${esc(textoValorContrato(c))}</span>`)}
+          ${lin('Sessões', `<span class="num">${usadas} de ${tot}${Number(c.sessoesAnteriores) ? ` (${c.sessoesAnteriores} antes do sistema)` : ''} · restam ${Math.max(0, tot - usadas)}</span>`)}
+          ${lin('Situação', c.status === 'ativo' ? 'Ativo' : 'Encerrado')}
+          ${c.dataInicio ? lin('Início', fmtDiaAno(c.dataInicio)) : ''}
+          ${c.obs ? lin('Observação', esc(c.obs)) : ''}
+          ${lin('Cadastro', `${esc(c.criadoPorNome || '—')}${c.atualizadoPorNome ? ` · última alteração: ${esc(c.atualizadoPorNome)}` : ''}`)}
+        </tbody></table>
+        ${ss.length ? `<details><summary class="nota" style="cursor:pointer">Sessões lançadas no sistema (${ss.reduce((a, x) => a + (Number(x.quantidade) || 1), 0)})</summary>
+          <table class="resumo"><tbody>${ss.map((x) => { const f = fx.get(x.id); return `<tr><td class="num">${fmtDiaAno(x.data)}</td><td>${f ? (f.ini === f.fim ? `sessão ${f.ini}` : `sessões ${f.ini} a ${f.fim}`) : ''}</td><td>${x.status === 'aprovada' ? 'Aprovada' : 'Pendente'}</td></tr>`; }).join('')}</tbody></table></details>` : ''}
+        <h3 style="margin:6px 0 0">Comprovante de pagamento do cliente</h3>
+        ${comps == null ? '<p class="nota">Carregando…</p>' : m.erroComps ? `<div class="aviso erro"><div>${esc(m.erroComps)}</div></div>`
+          : comps.length ? `<div style="display:grid;gap:10px">${comps.map((d) => `<div style="border:1px solid var(--linha, #ddd);border-radius:10px;padding:10px;display:grid;gap:8px">
+              ${String(d.dados || '').startsWith('data:image') ? `<img src="${d.dados}" alt="Comprovante" style="max-width:100%;max-height:360px;object-fit:contain;border-radius:6px;cursor:zoom-in" data-acao="abrirComprovante" data-id="${d.id}">` : '<div>📄 PDF</div>'}
+              <div class="nota">${esc(d.nome || 'comprovante')} · enviado por ${esc(d.enviadoPorNome || '—')}${d.enviadoEm ? ' em ' + fmtDataHora(d.enviadoEm) : ''}</div>
+              <div class="acoes"><button class="btn sm" data-acao="abrirComprovante" data-id="${d.id}">Abrir</button>${podeAnexar ? `<button class="btn sm bad" data-acao="excluirComprovante" data-id="${d.id}">Excluir</button>` : ''}</div></div>`).join('')}</div>`
+          : '<p class="nota" style="margin:0">Nenhum comprovante anexado.</p>'}
+        ${podeAnexar ? `<label class="btn" style="justify-self:start;cursor:pointer">${m.enviando ? 'Enviando…' : 'Anexar comprovante (print ou PDF)'}<input type="file" accept="image/*,application/pdf" data-change="anexarComprovante" hidden ${m.enviando ? 'disabled' : ''}></label>
+          <p class="nota" style="margin:0">Print da Stripe (imagem) ou PDF de até 650 KB. Imagens grandes são reduzidas automaticamente.</p>` : ''}
+        <div class="acoes">${podeAnexar ? `<button class="btn" data-acao="modal" data-tipo="contrato" data-id="${c.id}">Editar contrato</button>` : ''}<button class="btn" data-acao="fecharModal">Fechar</button></div>`;
+    }
   } else if (m.tipo === 'excluirContrato') {
     const c = contrato(m.id);
     corpo = `<h2>Excluir contrato Nº ${esc(c?.numero || '')}</h2>
@@ -1187,6 +1274,20 @@ const acoes = {
     await tentar(() => Promise.all(fs.map((f) => B.db.update('fechamentos', f.id, { aprovacao: ap }))), `${fs.length} pagamento(s) aprovado(s).`);
   },
   async pdf(d) { await tentar(() => exportarPDF(d.coach, S.mes)); },
+  verContrato(d) {
+    S.modal = { tipo: 'verContrato', id: d.id, comps: null };
+    render(true); carregarComprovantes(d.id);
+  },
+  abrirComprovante(d) {
+    const c = (S.modal?.comps || []).find((x) => x.id === d.id);
+    if (c?.dados) abrirComprovante(c.dados);
+  },
+  async excluirComprovante(d) {
+    const ctId = S.modal?.id;
+    if (!ctId || !window.confirm('Excluir este comprovante?')) return;
+    await tentar(() => B.db.batch([{ op: 'delete', col: 'comprovantes', id: d.id }]), 'Comprovante excluído.');
+    carregarComprovantes(ctId);
+  },
   async confirmarExcluirContrato() {
     const c = contrato(S.modal.id);
     S.modal = null; render();
@@ -1743,6 +1844,20 @@ $app.addEventListener('change', async (ev) => {
   else if (k === 'contratoBia') { S.modal.contrato = el.value; render(); }
   else if (k === 'ctCoach') { S.modal.coach = el.value; S.modal.cliente = ''; S.modal.servico = 'sessao'; render(); }
   else if (k === 'ctServico') { S.modal.servico = el.value; render(); }
+  else if (k === 'anexarComprovante') {
+    const arq = el.files?.[0]; const ctId = S.modal?.id;
+    if (!arq || !ctId) return;
+    const pdf = arq.type === 'application/pdf';
+    if (!pdf && !arq.type.startsWith('image/')) return toast('Envie uma imagem (print) ou um PDF.', true);
+    S.modal.enviando = true; render(true);
+    try {
+      const dados = pdf ? await lerArquivo(arq) : await comprimirImagem(arq);
+      if (dados.length > LIMITE_COMPROVANTE) throw new Error('O PDF passa de 650 KB. Envie um print da tela do pagamento.');
+      await tentar(() => B.db.add('comprovantes', { contratoId: ctId, nome: arq.name.slice(0, 120), tipo: pdf ? 'application/pdf' : 'image/jpeg', dados,
+        enviadoPor: uid(), enviadoPorNome: S.perfil.nome, enviadoEm: new Date().toISOString() }), 'Comprovante anexado.');
+    } catch (e) { toast(e.message || 'Não consegui ler o arquivo.', true); }
+    if (S.modal?.id === ctId) { S.modal.enviando = false; carregarComprovantes(ctId); }
+  }
   else if (k === 'ctForma') { S.modal.forma = el.value; render(); }
   else if (k === 'ctCliente') { S.modal.cliente = el.value; render(); }
   else if (k === 'coach') { S.coachSel = el.value; S.sel.clear(); render(); }
